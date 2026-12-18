@@ -1,0 +1,187 @@
+# Build the package index and keep the repo self-consistent.
+#
+#   push to main                       -> sign + rebuild db + index
+#   workflow_dispatch                  -> same, manual
+#
+# This repo is the source of truth: the db is a pure function of the
+# package files present here, so desync cannot survive a run. When the
+# package set is unchanged and everything already verifies, the run
+# skips the rebuild entirely and commits nothing.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Sign and publish
+    runs-on: ubuntu-latest
+    environment: release
+    container:
+      image: archlinux/archlinux:base-devel
+    steps:
+      - name: Update the container
+        run: |
+          pacman-key --init
+          pacman -Syy --disable-download-timeout --needed --noconfirm archlinux-keyring
+          pacman-key --populate archlinux
+          pacman -Syu --disable-download-timeout --needed --noconfirm
+          pacman -S --disable-download-timeout --needed --noconfirm git python
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Trust the workspace
+        run: |
+          # actions/checkout leaves the workspace owned by another uid
+          # inside the container
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Import the signing key
+        env:
+          PACMAN_SIGNING_PRIVATE_KEY: ${{ secrets.PACMAN_SIGNING_PRIVATE_KEY }}
+          PACMAN_SIGNING_FINGERPRINT: ${{ vars.PACMAN_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          gpg_dir="$RUNNER_TEMP/signing"
+          mkdir -p -m 700 "$gpg_dir"
+          export GNUPGHOME="$gpg_dir"
+          printf '%s\n' "$PACMAN_SIGNING_PRIVATE_KEY" | gpg --batch --import
+          fingerprint="$(gpg --list-keys --with-colons | awk -F: -v fp="$PACMAN_SIGNING_FINGERPRINT" '$1 == "fpr" && $10 == fp {print $10; exit}')"
+          test -n "$fingerprint" || { echo "Key fingerprint $PACMAN_SIGNING_FINGERPRINT not found in the imported key" >&2; exit 1; }
+          echo "fingerprint=$fingerprint" >> "$GITHUB_ENV"
+          echo "GNUPGHOME=$gpg_dir" >> "$GITHUB_ENV"
+
+      - name: Prune superseded -git builds and orphaned files
+        run: |
+          set -euo pipefail
+          # newest -git build per package name stays; release versions stay
+          for gitpkg in $(ls *.pkg.tar.zst 2>/dev/null | grep -- '-git-' || true); do
+            base="${gitpkg%%-git-*}"
+            newest="$(ls -1 "${base}"-git-*.pkg.tar.zst 2>/dev/null | sort -V | tail -1)"
+            for old in $(ls -1 "${base}"-git-*.pkg.tar.zst 2>/dev/null); do
+              if [ "$old" != "$newest" ]; then
+                git rm -q "$old"
+                rm -f "$old.sig"
+              fi
+            done
+          done
+          # signatures whose package file is gone (historic prune bug)
+          for sig in *.pkg.tar.zst.sig; do
+            [ -e "$sig" ] || continue
+            pkg="${sig%.sig}"
+            [ -e "$pkg" ] || { git rm -q "$sig"; echo "removed orphaned $sig"; }
+          done
+
+      - name: Check for changes
+        run: |
+          set -euo pipefail
+          # a fresh repo has no packages yet; the first upload starts
+          # the db
+          ls *.pkg.tar.zst >/dev/null 2>&1 || { echo "no packages yet"; exit 0; }
+          new_hash="$(sha256sum *.pkg.tar.zst 2>/dev/null | sha256sum | cut -d' ' -f1)"
+          old_hash="$(cat .pkgset-hash 2>/dev/null || true)"
+          consistent=true
+          sigs_ok=true
+          if [ -f lorelei.db.tar.gz ] && [ -f lorelei.db.tar.gz.sig ]; then
+            gpg --batch --verify lorelei.db.tar.gz.sig lorelei.db.tar.gz >/dev/null 2>&1 || consistent=false
+            python3 gen-index.py --check lorelei.db.tar.gz >/dev/null 2>&1 || consistent=false
+          else
+            consistent=false
+          fi
+          for pkg in *.pkg.tar.zst; do
+            [ -e "$pkg" ] || continue
+            gpg --batch --verify "${pkg}.sig" "$pkg" >/dev/null 2>&1 || sigs_ok=false
+          done
+          if [ "$new_hash" = "$old_hash" ] && [ "$consistent" = true ] && [ "$sigs_ok" = true ]; then
+            echo "Package set unchanged and everything verifies — nothing to publish"
+            echo "skip=true" >> "$GITHUB_ENV"
+          else
+            echo "skip=false" >> "$GITHUB_ENV"
+          fi
+          echo "$new_hash" > .pkgset-hash
+
+      - name: Sign the packages
+        if: env.skip != 'true'
+        run: |
+          set -euo pipefail
+          # anything unsigned, or signed by a key not in our keyring,
+          # gets re-signed with the current subkey
+          for pkg in *.pkg.tar.zst; do
+            [ -e "$pkg" ] || continue
+            if ! gpg --batch --verify "${pkg}.sig" "$pkg" >/dev/null 2>&1; then
+              rm -f "${pkg}.sig"
+              gpg --batch --yes --detach-sign \
+                --local-user "$fingerprint" --output "${pkg}.sig" "$pkg"
+              echo "re-signed $pkg"
+            fi
+          done
+
+      - name: Rebuild the databases from the repo contents
+        if: env.skip != 'true'
+        run: |
+          set -euo pipefail
+          # the db is a pure function of the package files in this repo.
+          # register in version order: the db holds ONE entry per package
+          # name, so the newest release must be added last. older release
+          # tarballs stay published (index links them, pacman -U installs
+          # them) even though they are not in the db.
+          rm -f lorelei.db.tar.gz lorelei.files.tar.gz \
+            lorelei.db.tar.gz.old lorelei.files.tar.gz.old
+          for pkg in $(ls -1 *.pkg.tar.zst | sort -V); do
+            repo-add lorelei.db.tar.gz "$pkg"
+          done
+
+      - name: Sign the databases
+        if: env.skip != 'true'
+        run: |
+          set -euo pipefail
+          for name in lorelei.db lorelei.files; do
+            tarball="$name.tar.gz"
+            [ -s "$tarball" ] || continue
+            [ -L "$name" ] || ln -s "$tarball" "$name"
+            gpg --batch --yes --detach-sign \
+              --local-user "$fingerprint" --output "$tarball.sig" "$tarball"
+            ln -sf "$tarball.sig" "$name.sig"
+          done
+
+      - name: Verify consistency
+        if: env.skip != 'true'
+        run: |
+          set -euo pipefail
+          [ -s lorelei.db.tar.gz ] || { echo "no packages yet — the db arrives with the first upload"; exit 0; }
+          gpg --batch --verify lorelei.db.tar.gz.sig lorelei.db.tar.gz
+          python3 gen-index.py --check lorelei.db.tar.gz
+          python3 gen-index.py lorelei.db.tar.gz > index.html
+          # repo-add re-creates .old backups on every package it adds;
+          # the repo never carries them
+          rm -f lorelei.db.tar.gz.old lorelei.files.tar.gz.old \
+            lorelei.db.tar.gz.old.sig lorelei.files.tar.gz.old.sig
+
+      - name: Publish the public key
+        run: |
+          set -euo pipefail
+          # lorelei.gpg must always match the key that signed the db.
+          gpg --armor --export "$fingerprint" > lorelei.gpg
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "Lorelei Aurora"
+          git config user.email "iam@l5i.me"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing new to publish"
+            exit 0
+          fi
+          git commit -q -m "chore: publish packages"
+          git push -q origin main
